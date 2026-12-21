@@ -224,6 +224,7 @@ const OPEN_ROLES: ResolvedRole[] = [
   { slug: 'relationship-growth-manager', title: 'Relationship & Growth Manager', roleCode: 'RGM', closingDate: null },
   { slug: 'content-creator-intern', title: 'Content Creator Intern', roleCode: 'CCI', closingDate: null },
   { slug: 'marketing-assistant-intern', title: 'Marketing Assistant Intern', roleCode: 'MAI', closingDate: null },
+  { slug: 'product-qa-project-manager', title: 'Product QA & Project Manager', roleCode: 'PQA', closingDate: null },
 ]
 
 function todayInBali(now = new Date()) {
