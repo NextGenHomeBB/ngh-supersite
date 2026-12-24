@@ -88,37 +88,26 @@ function randomRefToken() {
   return [...bytes].map((byte) => SAFE_REF_ALPHABET[byte % SAFE_REF_ALPHABET.length]).join('')
 }
 
-async function refExistsForActiveRole(env: Env, roleSlug: string, ref: string, now = new Date()) {
-  let cursor: string | undefined
-  do {
-    const listed = await env.CAREERS_BUCKET.list({ prefix: 'applications/', cursor })
-    const metadataJsons = listed.objects.filter((object) => object.key.endsWith('/metadata.json'))
-    for (const object of metadataJsons) {
-      const metadataObject = await env.CAREERS_BUCKET.get(object.key)
-      if (!metadataObject) continue
-      const metadata = (await metadataObject.json()) as {
-        ref?: string
-        roleSlug?: string
-        roleCloseDate?: string
-        retentionAnchorDate?: string
-      }
-      if (metadata.ref !== ref || metadata.roleSlug !== roleSlug) continue
-      // Same anchor as the cleanup cron, so "still on file" here and "not yet
-      // deleted" there can never disagree. An application with no anchor at all
-      // is never deleted, so it still counts as present.
-      const anchor = metadata.retentionAnchorDate || metadata.roleCloseDate
-      if (!anchor || !isApplicationExpired(anchor, now)) return true
-    }
-    cursor = listed.truncated ? listed.cursor : undefined
-  } while (cursor)
-  return false
+// One empty marker object per reference in use, outside `applications/`. This
+// replaced a scan that opened every stored metadata.json, one at a time, while
+// the applicant waited: it grew with each application, and nothing was saved
+// until it finished. The nightly cron keeps the markers in step with the
+// applications (see reconcileRefMarkers).
+const REF_MARKER_PREFIX = 'refs/'
+
+function refMarkerKey(ref: string) {
+  return `${REF_MARKER_PREFIX}${ref}`
 }
 
-async function generateApplicationRef(env: Env, role: { roleCode: string; slug: string }) {
+async function writeRefMarker(env: Env, ref: string) {
+  await env.CAREERS_BUCKET.put(refMarkerKey(ref), '{}', { httpMetadata: { contentType: 'application/json' } })
+}
+
+async function generateApplicationRef(env: Env, role: { roleCode: string }) {
   for (let attempt = 0; attempt < REF_COLLISION_ATTEMPTS; attempt += 1) {
     const ref = `${role.roleCode}-${randomRefToken()}`
     try {
-      if (!(await refExistsForActiveRole(env, role.slug, ref))) return ref
+      if (!(await env.CAREERS_BUCKET.head(refMarkerKey(ref)))) return ref
     } catch (error) {
       console.warn('Application ref collision check skipped:', error)
       return ref
@@ -412,6 +401,7 @@ async function sendTelegram(env: Env, metadata: {
 }
 
 async function handleFinalize(request: Request, env: Env) {
+  const startedAt = Date.now()
   const body = await readJson<FinalizeBody>(request)
   const appId = requireString(body.appId, 'appId')
   if (!APP_ID_RE.test(appId)) return badRequest('Invalid application ID.', env)
@@ -451,7 +441,9 @@ async function handleFinalize(request: Request, env: Env) {
   if (!resumeUpload || (!videoUrl && !role.videoOptional)) return badRequest(uploadsError(role), env)
 
   const answers = Object.fromEntries(body.answers.map((answer) => [answer.label, Array.isArray(answer.value) ? answer.value.join(', ') : answer.value]))
+  const checkedAt = Date.now()
   const ref = await generateApplicationRef(env, role)
+  const refAt = Date.now()
   const metadata = {
     appId,
     ref,
@@ -480,7 +472,15 @@ async function handleFinalize(request: Request, env: Env) {
     httpMetadata: { contentType: 'application/json' },
   })
 
-  await sendTelegram(env, metadata)
+  const savedAt = Date.now()
+
+  // The application is saved, so nothing below may fail the request. A marker
+  // that could not be written is restored by the nightly cron.
+  await Promise.all([
+    writeRefMarker(env, ref).catch((error) => console.warn(`Reference marker not written for ref ${ref}:`, error)),
+    sendTelegram(env, metadata),
+  ])
+  console.info(`Finalize timing for ref ${ref}: checks ${checkedAt - startedAt}ms, reference ${refAt - checkedAt}ms, save ${savedAt - refAt}ms, notify ${Date.now() - savedAt}ms`)
   return json({ ok: true, appId, ref }, {}, env)
 }
 
@@ -584,7 +584,27 @@ async function deletePrefix(bucket: R2Bucket, prefix: string) {
   } while (cursor)
 }
 
+// Makes the markers match the references still on file: adds the missing ones
+// (applications from before markers existed, or a failed write) and removes
+// those whose application is gone, so no reference outlives its data.
+async function reconcileRefMarkers(env: Env, activeRefs: Set<string>) {
+  const missing = new Set(activeRefs)
+  const orphaned: string[] = []
+  let cursor: string | undefined
+  do {
+    const listed = await env.CAREERS_BUCKET.list({ prefix: REF_MARKER_PREFIX, cursor })
+    for (const object of listed.objects) {
+      if (!missing.delete(object.key.slice(REF_MARKER_PREFIX.length))) orphaned.push(object.key)
+    }
+    cursor = listed.truncated ? listed.cursor : undefined
+  } while (cursor)
+  // R2 deletes at most 1000 keys per call.
+  for (let i = 0; i < orphaned.length; i += 1000) await env.CAREERS_BUCKET.delete(orphaned.slice(i, i + 1000))
+  for (const ref of missing) await writeRefMarker(env, ref)
+}
+
 async function cleanupExpiredApplications(env: Env, now = new Date()) {
+  const activeRefs = new Set<string>()
   let cursor: string | undefined
   let deleted = 0
   do {
@@ -595,7 +615,7 @@ async function cleanupExpiredApplications(env: Env, now = new Date()) {
     for (const object of metadataJsons) {
       const metadataObject = await env.CAREERS_BUCKET.get(object.key)
       if (!metadataObject) continue
-      const metadata = (await metadataObject.json()) as { roleCloseDate?: string; retentionAnchorDate?: string }
+      const metadata = (await metadataObject.json()) as { ref?: string; roleCloseDate?: string; retentionAnchorDate?: string }
       const prefix = object.key.slice(0, object.key.length - 'metadata.json'.length)
       // Applications stored before retentionAnchorDate existed only have
       // roleCloseDate, and every one of those came from a role that had a date.
@@ -603,6 +623,8 @@ async function cleanupExpiredApplications(env: Env, now = new Date()) {
       if (anchor && isApplicationExpired(anchor, now)) {
         await deletePrefix(env.CAREERS_BUCKET, prefix)
         deleted += 1
+      } else if (metadata.ref) {
+        activeRefs.add(metadata.ref)
       }
     }
 
@@ -621,6 +643,7 @@ async function cleanupExpiredApplications(env: Env, now = new Date()) {
 
     cursor = listed.truncated ? listed.cursor : undefined
   } while (cursor)
+  await reconcileRefMarkers(env, activeRefs)
   return deleted
 }
 
@@ -631,7 +654,10 @@ async function handleAdminDelete(request: Request, env: Env) {
   const body = await readJson<{ appId: string }>(request)
   const appId = requireString(body.appId, 'appId')
   if (!APP_ID_RE.test(appId)) return badRequest('Invalid application ID.', env)
+  const metadataObject = await env.CAREERS_BUCKET.get(`applications/${appId}/metadata.json`)
+  const ref = metadataObject ? ((await metadataObject.json()) as { ref?: string }).ref : undefined
   await deletePrefix(env.CAREERS_BUCKET, `applications/${appId}/`)
+  if (ref) await env.CAREERS_BUCKET.delete(refMarkerKey(ref))
   return json({ ok: true, appId }, {}, env)
 }
 
