@@ -163,8 +163,18 @@ function countKind(uploads: Array<{ kind: UploadKind }>, kind: UploadKind) {
   return uploads.filter((upload) => upload.kind === kind).length
 }
 
-function hasRequiredUploads(uploads: Array<{ kind: UploadKind }>) {
-  return uploads.length === 2 && countKind(uploads, 'resume') === 1 && countKind(uploads, 'introVideo') === 1
+// The resume is always required. The intro video is too, unless the role is
+// registered with `videoOptional`; then zero or one video is accepted.
+function hasRequiredUploads(uploads: Array<{ kind: UploadKind }>, role: ResolvedRole) {
+  const videos = countKind(uploads, 'introVideo')
+  if (countKind(uploads, 'resume') !== 1 || uploads.length !== 1 + videos) return false
+  return videos === 1 || (videos === 0 && role.videoOptional === true)
+}
+
+function uploadsError(role: ResolvedRole) {
+  return role.videoOptional
+    ? 'Exactly one resume and at most one intro video are required.'
+    : 'Exactly one resume and one intro video are required.'
 }
 
 function isSessionExpired(createdAt: string, now = new Date()) {
@@ -217,14 +227,16 @@ function isSessionExpired(createdAt: string, now = new Date()) {
 // "closed"), so `npm run check:career-roles` now diffs that manifest against
 // what this Worker actually accepts, in both directions. Run it after any
 // vacancy change on either side.
-type ResolvedRole = { slug: string; title: string; roleCode: string; closingDate: string | null }
+// videoOptional must match `videoOptional` on the role in rolesData.ts: the site
+// lets the applicant skip the video, and this Worker must then accept a CV alone.
+type ResolvedRole = { slug: string; title: string; roleCode: string; closingDate: string | null; videoOptional?: boolean }
 
 const OPEN_ROLES: ResolvedRole[] = [
   { slug: 'full-stack-developer', title: 'Full-Stack Developer', roleCode: 'JFD', closingDate: null },
   { slug: 'relationship-growth-manager', title: 'Relationship & Growth Manager', roleCode: 'RGM', closingDate: null },
   { slug: 'content-creator-intern', title: 'Content Creator Intern', roleCode: 'CCI', closingDate: null },
   { slug: 'marketing-assistant-intern', title: 'Marketing Assistant Intern', roleCode: 'MAI', closingDate: null },
-  { slug: 'product-qa-project-manager', title: 'Product QA & Project Manager', roleCode: 'PQA', closingDate: null },
+  { slug: 'product-qa-project-manager', title: 'Product QA & Project Manager', roleCode: 'PQA', closingDate: null, videoOptional: true },
 ]
 
 function todayInBali(now = new Date()) {
@@ -255,7 +267,7 @@ async function handlePresign(request: Request, env: Env) {
   const turnstileToken = requireString(body.turnstileToken, 'turnstileToken')
   const turnstile = await verifyTurnstile(turnstileToken, request, env)
   if (!turnstile.ok) return badRequest('Anti-bot verification failed.', env, 403)
-  if (!Array.isArray(body.files) || !hasRequiredUploads(body.files)) return badRequest('Exactly one resume and one intro video are required.', env)
+  if (!Array.isArray(body.files) || !hasRequiredUploads(body.files, role)) return badRequest(uploadsError(role), env)
 
   const uploads = body.files.map((file) => {
     const validation = validateUploadRequest(file)
@@ -368,6 +380,7 @@ async function sendTelegram(env: Env, metadata: {
   role: string
   ref: string
   applicantName: string
+  videoKey?: string
 }) {
   if (!env.TELEGRAM_NOTIFY_BOT_TOKEN || !env.TELEGRAM_NOTIFY_CHAT_ID) {
     console.info('Telegram test mode: notification skipped')
@@ -376,7 +389,7 @@ async function sendTelegram(env: Env, metadata: {
   const text = [
     `New ${metadata.role} application · ${metadata.applicantName} · Ref ${metadata.ref}`,
     `CV link: ${applicantLink(metadata.appId, 'cv')}`,
-    `Video link: ${applicantLink(metadata.appId, 'video')}`,
+    metadata.videoKey ? `Video link: ${applicantLink(metadata.appId, 'video')}` : 'Video: not provided (optional)',
   ].join('\n')
   // The ping is secondary: by the time it runs the application is already in
   // R2. A failure here must never reach the applicant — a 500 after a saved
@@ -416,8 +429,8 @@ async function handleFinalize(request: Request, env: Env) {
     await deletePrefix(env.CAREERS_BUCKET, `applications/${appId}/`)
     return badRequest('Upload session is expired. Please submit the form again.', env)
   }
-  if (!hasRequiredUploads(session.uploads) || !Array.isArray(body.uploads) || !hasRequiredUploads(body.uploads)) {
-    return badRequest('Exactly one resume and one intro video are required.', env)
+  if (!hasRequiredUploads(session.uploads, role) || !Array.isArray(body.uploads) || !hasRequiredUploads(body.uploads, role)) {
+    return badRequest(uploadsError(role), env)
   }
 
   const requestedKeys = new Set(body.uploads.map((upload) => upload.key))
@@ -435,7 +448,7 @@ async function handleFinalize(request: Request, env: Env) {
   const links = await signedGetLinks(env, finalUploads)
   const resumeUpload = finalUploads.find((upload) => upload.kind === 'resume')
   const videoUrl = links.find((link) => link.kind === 'introVideo')?.url
-  if (!resumeUpload || !videoUrl) return badRequest('Resume and intro video are required.', env)
+  if (!resumeUpload || (!videoUrl && !role.videoOptional)) return badRequest(uploadsError(role), env)
 
   const answers = Object.fromEntries(body.answers.map((answer) => [answer.label, Array.isArray(answer.value) ? answer.value.join(', ') : answer.value]))
   const ref = await generateApplicationRef(env, role)

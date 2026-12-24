@@ -339,6 +339,78 @@ describe('intake Worker hardening', () => {
     expect(bucket.objects.has(`applications/${appId}/metadata.json`)).toBe(false)
   })
 
+  it('keeps the intro video required for roles that do not mark it optional', async () => {
+    vi.setSystemTime(new Date('2026-12-24T12:00:00.000Z'))
+    const response = await worker.fetch(
+      jsonRequest('/uploads/presign', {
+        appId,
+        roleSlug: 'full-stack-developer',
+        turnstileToken: 'test-token',
+        files: [{ kind: 'resume', fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf' }],
+      }),
+      testEnv() as never,
+    )
+    expect(response.status).toBe(400)
+    await expect(response.json()).resolves.toEqual({ error: 'Exactly one resume and one intro video are required.' })
+  })
+
+  it('still requires a CV when the video is optional', async () => {
+    const response = await worker.fetch(
+      jsonRequest('/uploads/presign', {
+        appId,
+        roleSlug: 'product-qa-project-manager',
+        turnstileToken: 'test-token',
+        files: [{ kind: 'introVideo', fileName: 'intro.mp4', size: 12, contentType: 'video/mp4' }],
+      }),
+      testEnv() as never,
+    )
+    expect(response.status).toBe(400)
+  })
+
+  it('accepts a CV-only application end to end when the video is optional', async () => {
+    const bucket = new FakeBucket()
+    const calls: Array<{ url: string; body: { text: string } }> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), body: JSON.parse(String(init?.body)) })
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }))
+    const env = { ...testEnv(bucket), TELEGRAM_NOTIFY_BOT_TOKEN: 'test-telegram-token', TELEGRAM_NOTIFY_CHAT_ID: 'sandbox-group' } as never
+    const resume = { kind: 'resume', fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf' }
+
+    const presign = await worker.fetch(
+      jsonRequest('/uploads/presign', { appId, roleSlug: 'product-qa-project-manager', turnstileToken: 'test-token', files: [resume] }),
+      env,
+    )
+    expect(presign.status).toBe(200)
+    const { uploads } = await presign.json() as { uploads: Array<{ kind: string; key: string }> }
+    expect(uploads.map((upload) => upload.kind)).toEqual(['resume'])
+
+    bucket.seedFile(uploads[0].key, new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]))
+    const response = await worker.fetch(
+      jsonRequest('/applications', {
+        appId,
+        roleSlug: 'product-qa-project-manager',
+        consentAccepted: true,
+        candidate: { name: 'Jane Candidate', email: 'jane@example.com', phone: '+62 812' },
+        answers: validAnswers(),
+        uploads: [{ ...resume, key: uploads[0].key }],
+      }),
+      env,
+    )
+    expect(response.status).toBe(200)
+    const metadata = bucket.objects.get(`applications/${appId}/metadata.json`)?.body as { cvKey: string; videoKey?: string; videoUrl?: string }
+    expect(metadata.cvKey).toBe(uploads[0].key)
+    expect(metadata.videoKey).toBeUndefined()
+    expect(metadata.videoUrl).toBeUndefined()
+
+    const telegram = calls.find((call) => call.url.includes('api.telegram.org'))?.body
+    expect(telegram?.text).toContain('Video: not provided (optional)')
+    expect(telegram?.text).not.toContain(`/applicants/${appId}/video`)
+
+    const video = await worker.fetch(new Request(`https://intake.test/applicants/${appId}/video`), env)
+    expect(video.status).toBe(404)
+  })
+
   it('rejects finalize when a required candidate field (email) is missing', async () => {
     // Per-role questions are frontend-owned now; the Worker only enforces the
     // minimal identity fields it needs to contact the applicant. Date of birth
