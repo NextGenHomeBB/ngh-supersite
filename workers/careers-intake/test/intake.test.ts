@@ -411,6 +411,70 @@ describe('intake Worker hardening', () => {
     expect(video.status).toBe(404)
   })
 
+  function seedCvOnlySession(bucket: FakeBucket) {
+    bucket.seedJson(`applications/${appId}/session.json`, {
+      appId,
+      roleSlug: 'product-qa-project-manager',
+      createdAt: new Date().toISOString(),
+      uploads: [{ kind: 'resume', fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf', key: resumeKey }],
+    })
+    bucket.seedFile(resumeKey, new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]))
+    return jsonRequest('/applications', {
+      appId,
+      roleSlug: 'product-qa-project-manager',
+      consentAccepted: true,
+      candidate: { name: 'Jane Candidate', email: 'jane@example.com', phone: '+62 812' },
+      answers: validAnswers(),
+      uploads: [{ kind: 'resume', key: resumeKey, fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf' }],
+    })
+  }
+
+  // The applicant used to wait while every stored application was opened.
+  it('never reads other applications while the applicant waits', async () => {
+    const bucket = new FakeBucket()
+    for (let i = 0; i < 200; i += 1) {
+      bucket.seedJson(`applications/other-${i}/metadata.json`, { ref: `PQA-X${i}`, roleSlug: 'product-qa-project-manager' })
+    }
+    const request = seedCvOnlySession(bucket)
+    const get = vi.spyOn(bucket, 'get')
+    const list = vi.spyOn(bucket, 'list')
+
+    const response = await worker.fetch(request, testEnv(bucket) as never)
+
+    expect(response.status).toBe(200)
+    expect(list).not.toHaveBeenCalled()
+    expect(get.mock.calls.every(([key]) => key.startsWith(`applications/${appId}/`))).toBe(true)
+  })
+
+  it('still confirms a saved application when the reference marker cannot be written', async () => {
+    const bucket = new FakeBucket()
+    const request = seedCvOnlySession(bucket)
+    const put = bucket.put.bind(bucket)
+    vi.spyOn(bucket, 'put').mockImplementation(async (key, value) => {
+      if (key.startsWith('refs/')) throw new Error('R2 unavailable')
+      return put(key, value)
+    })
+
+    const response = await worker.fetch(request, testEnv(bucket) as never)
+
+    expect(response.status).toBe(200)
+    expect(bucket.objects.has(`applications/${appId}/metadata.json`)).toBe(true)
+  })
+
+  it('removes the reference marker when an application is deleted by an admin', async () => {
+    const bucket = new FakeBucket()
+    bucket.seedJson(`applications/${appId}/metadata.json`, { appId, ref: 'PQA-TEST' })
+    bucket.seedJson('refs/PQA-TEST', {})
+    bucket.seedJson('refs/PQA-KEEP', {})
+    const request = jsonRequest('/admin/delete-application', { appId })
+    request.headers.set('Authorization', 'Bearer test-admin')
+
+    const response = await worker.fetch(request, { ...testEnv(bucket), ADMIN_DELETE_TOKEN: 'test-admin' } as never)
+
+    expect(response.status).toBe(200)
+    expect([...bucket.objects.keys()]).toEqual(['refs/PQA-KEEP'])
+  })
+
   it('rejects finalize when a required candidate field (email) is missing', async () => {
     // Per-role questions are frontend-owned now; the Worker only enforces the
     // minimal identity fields it needs to contact the applicant. Date of birth
@@ -464,6 +528,7 @@ describe('intake Worker hardening', () => {
       roleCloseDate: '2099-12-31',
       ref: 'OPM-AAAA',
     })
+    bucket.seedJson('refs/OPM-AAAA', {})
     bucket.seedFile(resumeKey, new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]))
     bucket.seedFile(videoKey, new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]))
     let randomCall = 0
@@ -515,6 +580,7 @@ describe('intake Worker hardening', () => {
     expect(metadata.answers.availability).toBe('now')
     expect(appId).not.toContain(metadata.ref.replace('OPM-', ''))
     expect(metadata.videoUrl).toContain(videoKey)
+    expect(bucket.objects.has('refs/OPM-BBBB')).toBe(true)
 
     const telegram = calls.find((call) => call.url.includes('api.telegram.org'))?.body as { text: string }
     expect(telegram.text).toContain('New Operations & Planning Manager application · Jane Candidate · Ref OPM-BBBB')

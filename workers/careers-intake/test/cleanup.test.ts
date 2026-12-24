@@ -19,6 +19,10 @@ class FakeBucket {
     return { objects, truncated: false, cursor: undefined }
   }
 
+  async put(key: string, value: string) {
+    this.objects.set(key, { key, body: JSON.parse(value) })
+  }
+
   async get(key: string) {
     const object = this.objects.get(key)
     if (!object) return null
@@ -110,5 +114,23 @@ describe('scheduled retention cleanup', () => {
 
     expect(deleted).toBe(0)
     expect(bucket.objects.has('applications/anchorless/resume.pdf')).toBe(true)
+  })
+
+  it('keeps reference markers in step with the applications on file', async () => {
+    const bucket = new FakeBucket()
+    bucket.seed('applications/expired/metadata.json', { ref: 'OPM-GONE', roleCloseDate: '2026-07-01' })
+    bucket.seed('refs/OPM-GONE', {})
+    // stored before markers existed, so it has none yet
+    bucket.seed('applications/kept/metadata.json', { ref: 'PQA-KEPT', retentionAnchorDate: '2027-07-01' })
+    bucket.seed('applications/marked/metadata.json', { ref: 'PQA-MARK', retentionAnchorDate: '2027-07-01' })
+    bucket.seed('refs/PQA-MARK', {})
+
+    await cleanupExpiredApplications(
+      { CAREERS_BUCKET: bucket } as never,
+      addDaysUtc('2026-07-01', RETENTION_DAYS_AFTER_ROLE_CLOSE + 1),
+    )
+
+    const markers = [...bucket.objects.keys()].filter((key) => key.startsWith('refs/')).sort()
+    expect(markers).toEqual(['refs/PQA-KEPT', 'refs/PQA-MARK'])
   })
 })
