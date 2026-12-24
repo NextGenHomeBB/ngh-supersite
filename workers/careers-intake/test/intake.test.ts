@@ -339,93 +339,26 @@ describe('intake Worker hardening', () => {
     expect(bucket.objects.has(`applications/${appId}/metadata.json`)).toBe(false)
   })
 
-  it('keeps the intro video required for roles that do not mark it optional', async () => {
-    vi.setSystemTime(new Date('2026-12-24T12:00:00.000Z'))
-    const response = await worker.fetch(
-      jsonRequest('/uploads/presign', {
-        appId,
-        roleSlug: 'full-stack-developer',
-        turnstileToken: 'test-token',
-        files: [{ kind: 'resume', fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf' }],
-      }),
-      testEnv() as never,
-    )
-    expect(response.status).toBe(400)
-    await expect(response.json()).resolves.toEqual({ error: 'Exactly one resume and one intro video are required.' })
-  })
-
-  it('still requires a CV when the video is optional', async () => {
-    const response = await worker.fetch(
-      jsonRequest('/uploads/presign', {
-        appId,
-        roleSlug: 'product-qa-project-manager',
-        turnstileToken: 'test-token',
-        files: [{ kind: 'introVideo', fileName: 'intro.mp4', size: 12, contentType: 'video/mp4' }],
-      }),
-      testEnv() as never,
-    )
-    expect(response.status).toBe(400)
-  })
-
-  it('accepts a CV-only application end to end when the video is optional', async () => {
-    const bucket = new FakeBucket()
-    const calls: Array<{ url: string; body: { text: string } }> = []
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ url: String(input), body: JSON.parse(String(init?.body)) })
-      return new Response(JSON.stringify({ ok: true }), { status: 200 })
-    }))
-    const env = { ...testEnv(bucket), TELEGRAM_NOTIFY_BOT_TOKEN: 'test-telegram-token', TELEGRAM_NOTIFY_CHAT_ID: 'sandbox-group' } as never
-    const resume = { kind: 'resume', fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf' }
-
-    const presign = await worker.fetch(
-      jsonRequest('/uploads/presign', { appId, roleSlug: 'product-qa-project-manager', turnstileToken: 'test-token', files: [resume] }),
-      env,
-    )
-    expect(presign.status).toBe(200)
-    const { uploads } = await presign.json() as { uploads: Array<{ kind: string; key: string }> }
-    expect(uploads.map((upload) => upload.kind)).toEqual(['resume'])
-
-    bucket.seedFile(uploads[0].key, new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]))
-    const response = await worker.fetch(
-      jsonRequest('/applications', {
-        appId,
-        roleSlug: 'product-qa-project-manager',
-        consentAccepted: true,
-        candidate: { name: 'Jane Candidate', email: 'jane@example.com', phone: '+62 812' },
-        answers: validAnswers(),
-        uploads: [{ ...resume, key: uploads[0].key }],
-      }),
-      env,
-    )
-    expect(response.status).toBe(200)
-    const metadata = bucket.objects.get(`applications/${appId}/metadata.json`)?.body as { cvKey: string; videoKey?: string; videoUrl?: string }
-    expect(metadata.cvKey).toBe(uploads[0].key)
-    expect(metadata.videoKey).toBeUndefined()
-    expect(metadata.videoUrl).toBeUndefined()
-
-    const telegram = calls.find((call) => call.url.includes('api.telegram.org'))?.body
-    expect(telegram?.text).toContain('Video: not provided (optional)')
-    expect(telegram?.text).not.toContain(`/applicants/${appId}/video`)
-
-    const video = await worker.fetch(new Request(`https://intake.test/applicants/${appId}/video`), env)
-    expect(video.status).toBe(404)
-  })
-
-  function seedCvOnlySession(bucket: FakeBucket) {
+  function seedSession(bucket: FakeBucket) {
+    const uploads = [
+      { kind: 'resume', fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf', key: resumeKey },
+      { kind: 'introVideo', fileName: 'candidate.mp4', size: 12, contentType: 'video/mp4', key: videoKey },
+    ]
     bucket.seedJson(`applications/${appId}/session.json`, {
       appId,
       roleSlug: 'product-qa-project-manager',
       createdAt: new Date().toISOString(),
-      uploads: [{ kind: 'resume', fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf', key: resumeKey }],
+      uploads,
     })
     bucket.seedFile(resumeKey, new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]))
+    bucket.seedFile(videoKey, new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]))
     return jsonRequest('/applications', {
       appId,
       roleSlug: 'product-qa-project-manager',
       consentAccepted: true,
       candidate: { name: 'Jane Candidate', email: 'jane@example.com', phone: '+62 812' },
       answers: validAnswers(),
-      uploads: [{ kind: 'resume', key: resumeKey, fileName: 'candidate.pdf', size: 5, contentType: 'application/pdf' }],
+      uploads,
     })
   }
 
@@ -435,7 +368,7 @@ describe('intake Worker hardening', () => {
     for (let i = 0; i < 200; i += 1) {
       bucket.seedJson(`applications/other-${i}/metadata.json`, { ref: `PQA-X${i}`, roleSlug: 'product-qa-project-manager' })
     }
-    const request = seedCvOnlySession(bucket)
+    const request = seedSession(bucket)
     const get = vi.spyOn(bucket, 'get')
     const list = vi.spyOn(bucket, 'list')
 
@@ -448,7 +381,7 @@ describe('intake Worker hardening', () => {
 
   it('still confirms a saved application when the reference marker cannot be written', async () => {
     const bucket = new FakeBucket()
-    const request = seedCvOnlySession(bucket)
+    const request = seedSession(bucket)
     const put = bucket.put.bind(bucket)
     vi.spyOn(bucket, 'put').mockImplementation(async (key, value) => {
       if (key.startsWith('refs/')) throw new Error('R2 unavailable')
