@@ -51,6 +51,11 @@ export default function RootLayout({
     <html lang="en" className={`${playfair.variable} ${inter.variable}`}>
       <head>
         <meta name="google-site-verification" content="P3HGzETX6VO31yg9Smik4_ZJPrGz4QR00C9cOJw6oMo" />
+        <script
+          async
+          src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-2168536440891655"
+          crossOrigin="anonymous"
+        />
       </head>
       <body>
         <ScrollProgress />
